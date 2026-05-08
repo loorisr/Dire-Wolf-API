@@ -1,5 +1,7 @@
-// Package api provides the HTTP REST + WebSocket API server.
-package api
+// HTTP REST + WebSocket server that processes KISS frames, decodes AX.25/APRS,
+// stores packets in a ring buffer, serves JSON endpoints, broadcasts to
+// WebSocket clients, and optionally writes to a CSV log.
+package main
 
 import (
 	"bytes"
@@ -10,6 +12,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -17,45 +20,38 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
-
-	"direwolf_api/aprs"
-	"direwolf_api/ax25"
-	"direwolf_api/kiss"
 )
 
-// ─── Data types ──────────────────────────────────────────────────────────────
-
-// Packet is the enriched data structure stored and served by the API.
+// Packet is the enriched view of a received AX.25 frame stored and served by the API.
 type Packet struct {
-	ID        int64        `json:"id"`
-	Timestamp time.Time    `json:"timestamp"`
-	Port      byte         `json:"port"`
-	RawHex    string       `json:"raw_hex"`
-	Source    string       `json:"source,omitempty"`
-	Dest      string       `json:"dest,omitempty"`
-	Via       string       `json:"via,omitempty"`
-	Path      string       `json:"path,omitempty"`
-	PID       byte         `json:"pid,omitempty"`
-	InfoRaw   string       `json:"info_raw,omitempty"`
-	APRS      *aprs.Packet `json:"aprs,omitempty"`
-	Error     string       `json:"error,omitempty"`
+	ID        int64       `json:"id"`
+	Timestamp time.Time   `json:"timestamp"`
+	Port      byte        `json:"port"`
+	RawHex    string      `json:"raw_hex"`
+	Source    string      `json:"source,omitempty"`
+	Dest      string      `json:"dest,omitempty"`
+	Via       string      `json:"via,omitempty"`
+	Path      string      `json:"path,omitempty"`
+	PID       byte        `json:"pid,omitempty"`
+	InfoRaw   string      `json:"info_raw,omitempty"`
+	APRS      *APRSPacket `json:"aprs,omitempty"`
+	Error     string      `json:"error,omitempty"`
 }
 
-// Stats holds aggregate statistics about received packets.
+// Stats holds aggregate counters exposed via GET /api/stats.
 type Stats struct {
 	TotalPackets int64     `json:"total_packets"`
 	TotalErrors  int64     `json:"total_errors"`
 	StartTime    time.Time `json:"start_time"`
 	Uptime       string    `json:"uptime"`
 }
-
-// ─── Server ───────────────────────────────────────────────────────────────────
 
 // Server is the combined HTTP REST + WebSocket server.
 type Server struct {
@@ -64,13 +60,14 @@ type Server struct {
 	certFile   string
 	keyFile    string
 	maxPackets int
-	kiss       *kiss.Client
+	csvPath    string
+	kiss       *Client
 
 	mu      sync.RWMutex
 	packets []*Packet
 	pktByID map[int64]*Packet
 
-	counter int64 // auto-increment packet ID
+	counter int64
 	total   int64
 	errors  int64
 
@@ -80,29 +77,156 @@ type Server struct {
 	wsClients map[*websocket.Conn]bool
 
 	upgrader websocket.Upgrader
+
+	csvMu     sync.Mutex
+	csvWriter *csv.Writer
+	csvFile   *os.File
 }
 
-// NewServer creates a new Server.
-func NewServer(addr, tlsAddr, certFile, keyFile string, maxPackets int, kissClient *kiss.Client) *Server {
-	return &Server{
+// NewServer creates a Server. If csvPath is non-empty, a CSV file is created
+// and a header row is written immediately.
+func NewServer(addr, tlsAddr, certFile, keyFile string, maxPackets int, csvPath string, kissClient *Client) *Server {
+	s := &Server{
 		addr:       addr,
 		tlsAddr:    tlsAddr,
 		certFile:   certFile,
 		keyFile:    keyFile,
 		maxPackets: maxPackets,
+		csvPath:    csvPath,
 		kiss:       kissClient,
 		wsClients:  make(map[*websocket.Conn]bool),
-		pktByID:   make(map[int64]*Packet),
+		pktByID:    make(map[int64]*Packet),
 		startTime:  time.Now(),
 		upgrader: websocket.Upgrader{
-			// Accept all origins (add your own check in production)
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
 	}
+
+	if csvPath != "" {
+		f, err := os.Create(csvPath)
+		if err != nil {
+			log.Printf("[CSV] Failed to create %s: %v", csvPath, err)
+		} else {
+			s.csvFile = f
+			s.csvWriter = csv.NewWriter(f)
+			s.csvWriter.Write(csvHeader())
+			s.csvWriter.Flush()
+			log.Printf("[CSV] Writing to %s", csvPath)
+		}
+	}
+
+	return s
 }
 
-// Start begins processing frames and listening for HTTP connections.
-// It blocks until the context is cancelled.
+// csvHeader returns the column names for the CSV output file.
+func csvHeader() []string {
+	return []string{
+		"id", "timestamp", "port",
+		"source", "dest", "via", "path", "pid",
+		"info_raw", "raw_hex", "error",
+		"aprs_type",
+		"lat", "lon", "symbol", "speed_kmh", "course_deg", "altitude_m",
+		"msg_addressee", "msg_text", "msg_id",
+		"weather_temp", "weather_humidity", "weather_pressure",
+		"weather_wind_dir", "weather_wind_speed", "weather_wind_gust",
+		"weather_rain_hour", "weather_rain_day",
+		"status", "comment",
+	}
+}
+
+// writeCSV appends a row to the CSV file and flushes immediately.
+// This is a no-op if csvPath was not configured.
+func (s *Server) writeCSV(pkt *Packet) {
+	if s.csvWriter == nil {
+		return
+	}
+	s.csvMu.Lock()
+	defer s.csvMu.Unlock()
+
+	row := []string{
+		strconv.FormatInt(pkt.ID, 10),
+		pkt.Timestamp.Format(time.RFC3339Nano),
+		strconv.Itoa(int(pkt.Port)),
+		pkt.Source,
+		pkt.Dest,
+		pkt.Via,
+		pkt.Path,
+		fmt.Sprintf("0x%02X", pkt.PID),
+		pkt.InfoRaw,
+		pkt.RawHex,
+		pkt.Error,
+	}
+
+	if pkt.APRS != nil {
+		a := pkt.APRS
+		row = append(row, string(a.Type))
+
+		if a.Position != nil {
+			row = append(row,
+				strconv.FormatFloat(a.Position.Lat, 'f', 6, 64),
+				strconv.FormatFloat(a.Position.Lon, 'f', 6, 64),
+				a.Position.Symbol,
+				optFloat(a.Position.Speed, 2),
+				optInt(a.Position.Course),
+				optFloat(a.Position.Altitude, 1),
+			)
+		} else {
+			row = append(row, "", "", "", "", "", "")
+		}
+
+		if a.Message != nil {
+			row = append(row, a.Message.Addressee, a.Message.Text, a.Message.MsgID)
+		} else {
+			row = append(row, "", "", "")
+		}
+
+		if a.Weather != nil {
+			w := a.Weather
+			row = append(row,
+				optFloat(w.Temp, 1),
+				optInt(w.Humidity),
+				optFloat(w.Pressure, 1),
+				optInt(w.WindDir),
+				optFloat(w.WindSpeed, 2),
+				optFloat(w.WindGust, 2),
+				optFloat(w.RainHour, 2),
+				optFloat(w.RainDay, 2),
+			)
+		} else {
+			row = append(row, "", "", "", "", "", "", "", "")
+		}
+
+		row = append(row, a.Status, a.Comment)
+	} else {
+		row = append(row,
+			"",                                                     // aprs_type
+			"", "", "", "", "", "",                            // position
+			"", "", "",                                         // message
+			"", "", "", "", "", "", "", "",                   // weather
+			"", "",                                              // status, comment
+		)
+	}
+
+	s.csvWriter.Write(row)
+	s.csvWriter.Flush()
+}
+
+func optFloat(v *float64, prec int) string {
+	if v == nil {
+		return ""
+	}
+	return strconv.FormatFloat(*v, 'f', prec, 64)
+}
+
+func optInt(v *int) string {
+	if v == nil {
+		return ""
+	}
+	return strconv.Itoa(*v)
+}
+
+// Start begins processing KISS frames and listening for HTTP connections.
+// It blocks until the context is cancelled or a fatal listen error occurs.
 func (s *Server) Start(ctx context.Context) error {
 	go s.processFrames(ctx)
 
@@ -124,6 +248,10 @@ func (s *Server) Start(ctx context.Context) error {
 	go func() {
 		<-ctx.Done()
 		srv.Close()
+		if s.csvFile != nil {
+			s.csvWriter.Flush()
+			s.csvFile.Close()
+		}
 	}()
 
 	if s.tlsAddr != "" {
@@ -176,8 +304,7 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
-// ─── Frame processing ─────────────────────────────────────────────────────────
-
+// processFrames reads from the KISS channel and passes each frame to ingest.
 func (s *Server) processFrames(ctx context.Context) {
 	for {
 		select {
@@ -192,7 +319,9 @@ func (s *Server) processFrames(ctx context.Context) {
 	}
 }
 
-func (s *Server) ingest(frame kiss.Frame) {
+// ingest decodes a KISS frame into a Packet, stores it in the ring buffer,
+// writes it to the CSV file (if enabled), and broadcasts to WebSocket clients.
+func (s *Server) ingest(frame KISSFrame) {
 	id := atomic.AddInt64(&s.counter, 1)
 	pkt := &Packet{
 		ID:        id,
@@ -201,7 +330,7 @@ func (s *Server) ingest(frame kiss.Frame) {
 		RawHex:    hex.EncodeToString(frame.Data),
 	}
 
-	ax25Frame, err := ax25.Decode(frame.Data)
+	ax25Frame, err := DecodeAX25(frame.Data)
 	if err != nil {
 		pkt.Error = fmt.Sprintf("AX.25: %v", err)
 		atomic.AddInt64(&s.errors, 1)
@@ -213,9 +342,8 @@ func (s *Server) ingest(frame kiss.Frame) {
 		pkt.PID = ax25Frame.PID
 		pkt.InfoRaw = string(ax25Frame.Info)
 
-		// APRS uses UI frames with PID 0xF0 (no layer 3)
 		if ax25Frame.Type == "UI" && ax25Frame.PID == 0xF0 {
-			pkt.APRS = aprs.Decode(ax25Frame.Info, pkt.Source, pkt.Dest)
+			pkt.APRS = DecodeAPRS(ax25Frame.Info, pkt.Source, pkt.Dest)
 		}
 	}
 
@@ -234,11 +362,12 @@ func (s *Server) ingest(frame kiss.Frame) {
 	}
 	s.mu.Unlock()
 
+	s.writeCSV(pkt)
 	s.broadcast(pkt)
 }
 
-// ─── WebSocket broadcast ──────────────────────────────────────────────────────
-
+// broadcast JSON-marshals a packet and sends it to every connected WebSocket
+// client. Dead connections are removed from the client set.
 func (s *Server) broadcast(pkt *Packet) {
 	data, err := json.Marshal(pkt)
 	if err != nil {
@@ -256,10 +385,6 @@ func (s *Server) broadcast(pkt *Packet) {
 	}
 }
 
-// ─── TLS helpers ─────────────────────────────────────────────────────────────
-
-// tlsHandshakeFilter is an io.Writer that drops TLS handshake error lines
-// (expected noise when a browser hasn't yet accepted a self-signed cert).
 type tlsHandshakeFilter struct{ w interface{ Write([]byte) (int, error) } }
 
 func (f tlsHandshakeFilter) Write(p []byte) (int, error) {
@@ -269,8 +394,8 @@ func (f tlsHandshakeFilter) Write(p []byte) (int, error) {
 	return f.w.Write(p)
 }
 
-// selfSignedTLS generates an in-memory self-signed ECDSA certificate valid for
-// localhost / 127.0.0.1 for one year.
+// selfSignedTLS generates an in-memory self-signed ECDSA P-256 certificate
+// valid for localhost/127.0.0.1 for one year.
 func selfSignedTLS() (*tls.Config, error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -299,14 +424,12 @@ func selfSignedTLS() (*tls.Config, error) {
 	}, nil
 }
 
-// ─── HTTP handlers ────────────────────────────────────────────────────────────
-
 func jsonHeader(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 }
 
-// GET /api/packets?limit=N&offset=N
+// GET /api/packets?limit=N&offset=N — returns newest-first paginated list.
 func (s *Server) handlePackets(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit := 100
@@ -322,7 +445,6 @@ func (s *Server) handlePackets(w http.ResponseWriter, r *http.Request) {
 	all := s.packets
 	s.mu.RUnlock()
 
-	// Return newest-first
 	result := make([]*Packet, 0, limit)
 	for i := len(all) - 1 - offset; i >= 0 && len(result) < limit; i-- {
 		result = append(result, all[i])
@@ -337,7 +459,7 @@ func (s *Server) handlePackets(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GET /api/packets/{id}
+// GET /api/packets/{id} — returns a single packet by its auto-increment ID.
 func (s *Server) handlePacket(w http.ResponseWriter, r *http.Request) {
 	idStr := r.URL.Path[len("/api/packets/"):]
 	id, err := strconv.ParseInt(idStr, 10, 64)
@@ -356,7 +478,7 @@ func (s *Server) handlePacket(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(found)
 }
 
-// GET /api/stats
+// GET /api/stats — aggregate packet counters and uptime.
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	uptime := time.Since(s.startTime)
 	jsonHeader(w)
@@ -368,7 +490,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GET /api/status
+// GET /api/status — KISS connection state.
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	state := s.kiss.State()
 	stateStr := []string{"disconnected", "connecting", "connected"}[state]
@@ -379,7 +501,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GET /ws – WebSocket endpoint
+// GET /ws — upgrades to WebSocket, replays last 50 packets, then broadcasts
+// live packets. The read loop detects client disconnection.
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -392,7 +515,6 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.wsMu.Unlock()
 	log.Printf("[WS] client connected: %s", conn.RemoteAddr())
 
-	// Replay last 50 packets so the UI is populated immediately
 	s.mu.RLock()
 	replay := s.packets
 	if len(replay) > 50 {
@@ -408,7 +530,6 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		conn.WriteMessage(websocket.TextMessage, data)
 	}
 
-	// Keep reading to detect disconnection
 	for {
 		if _, _, err := conn.ReadMessage(); err != nil {
 			break
@@ -422,7 +543,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[WS] client disconnected: %s", conn.RemoteAddr())
 }
 
-// GET / – Web UI
+// GET / — embedded Web UI with Leaflet map, live packet list, and detail inspector.
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
@@ -431,8 +552,6 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprint(w, indexHTML)
 }
-
-// ─── Embedded Web UI ─────────────────────────────────────────────────────────
 
 const indexHTML = `<!DOCTYPE html>
 <html lang="en">
